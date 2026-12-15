@@ -1,5 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
+#![cfg_attr(
+    test,
+    expect(
+        unreachable_pub,
+        reason = "actions! generates public actions in private test modules"
+    )
+)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
 
 pub extern crate accesskit;
@@ -35,6 +42,7 @@ mod color;
 mod element;
 mod elements;
 mod executor;
+mod file_system;
 mod geometry;
 mod gestures;
 mod global;
@@ -110,6 +118,7 @@ pub use color::*;
 pub use element::*;
 pub use elements::*;
 pub use executor::*;
+pub(crate) use file_system::{FileSystem, LocalFileSystem, ReadLimit};
 pub use geometry::*;
 pub use gestures::*;
 pub use global::*;

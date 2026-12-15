@@ -28,9 +28,11 @@ use crate::{
     ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
     hash, point, px, size,
 };
+#[cfg(test)]
+use anyhow::Context as _;
+use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
-use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
@@ -38,8 +40,6 @@ pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
 #[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
-use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
@@ -48,7 +48,6 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
@@ -356,7 +355,16 @@ pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
     fn platform_info(&self) -> PlatformInfo;
 
-    fn background_executor(&self) -> BackgroundExecutor;
+    /// GPUI derives background work from [`Self::foreground_executor`] even if this is overridden.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use foreground_executor().background_executor() instead"
+    )]
+    fn background_executor(&self) -> BackgroundExecutor {
+        self.foreground_executor().background_executor()
+    }
+
+    /// Returns the UI executor from which the app derives its background executor.
     fn foreground_executor(&self) -> ForegroundExecutor;
     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;
 
@@ -377,8 +385,10 @@ pub trait Platform: 'static {
     /// Sets the initial or current activation policy. Has no effect outside macOS.
     fn set_activation_policy(&self, _policy: ActivationPolicy) {}
     fn hide(&self);
-    fn hide_other_apps(&self);
-    fn unhide_other_apps(&self);
+    /// Hides other applications on platforms that support it.
+    fn hide_other_apps(&self) {}
+    /// Shows hidden applications on platforms that support it.
+    fn unhide_other_apps(&self) {}
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>>;
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>;
@@ -436,16 +446,19 @@ pub trait Platform: 'static {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
-    fn can_select_mixed_files_and_dirs(&self) -> bool;
+    /// Whether a single path prompt can select both files and directories.
+    fn can_select_mixed_files_and_dirs(&self) -> bool {
+        false
+    }
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
     /// Registers the callback invoked when the system is about to sleep.
-    fn on_system_sleep(&self, callback: Box<dyn FnMut()>);
+    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
     /// Registers the callback invoked when the system resumes from sleep.
-    fn on_system_wake(&self, callback: Box<dyn FnMut()>);
+    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
 
     // Mobile platform methods. On mobile the OS owns the application
     // lifecycle: apps are backgrounded, foregrounded, and killed at the
@@ -471,12 +484,27 @@ pub trait Platform: 'static {
         None
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap);
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
+    /// Installs the application's menu bar on platforms with native menus.
+    fn install_menus(&self, _menus: &[Menu], _keymap: &Keymap) {}
+
+    #[deprecated(
+        since = "0.4.0",
+        note = "use App::set_menus or implement Platform::install_menus"
+    )]
+    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
+        self.install_menus(&menus, keymap);
+    }
+
+    #[deprecated(
+        since = "0.4.0",
+        note = "menus are now stored by App; use App::get_menus"
+    )]
+    fn get_menus(&self) -> Option<Vec<Menu>> {
         None
     }
 
-    fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap);
+    /// Sets the application icon's menu on platforms that support it.
+    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
     fn perform_dock_menu_action(&self, _action: usize) {}
     fn add_recent_document(&self, _path: &Path) {}
     fn update_jump_list(
@@ -486,17 +514,21 @@ pub trait Platform: 'static {
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
         Task::ready(Vec::new())
     }
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>);
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>);
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>);
+    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {}
+    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {}
 
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
 
-    fn thermal_state(&self) -> ThermalState;
-    fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>);
+    /// Returns the system's thermal state, or [`ThermalState::Nominal`] if unavailable.
+    fn thermal_state(&self) -> ThermalState {
+        ThermalState::Nominal
+    }
+    /// Registers the callback invoked when the system's thermal state changes.
+    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>>;
 
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
@@ -618,7 +650,10 @@ pub trait Platform: 'static {
     fn delete_credentials(&self, url: &str) -> Task<Result<()>>;
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper>;
+    #[deprecated(since = "0.4.0", note = "use keyboard_layout().mapper() instead")]
+    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+        self.keyboard_layout().mapper()
+    }
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>);
 }
 
@@ -1199,9 +1234,15 @@ pub enum TextInputStateChange {
 
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+    /// Returns the window's bounds; see [`crate::Window::bounds`] for what they
+    /// cover on each platform.
     fn bounds(&self) -> Bounds<Pixels>;
     fn is_maximized(&self) -> bool;
     fn window_bounds(&self) -> WindowBounds;
+    /// Returns the size of the area GPUI lays out and draws into.
+    ///
+    /// This differs from the size of [`Self::bounds`] when the bounds include a
+    /// frame, such as an opaque native titlebar on macOS.
     fn content_size(&self) -> Size<Pixels>;
     /// Returns the visible viewport in logical pixels relative to the content origin.
     ///
@@ -1223,7 +1264,37 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn prepare_frame(&self) -> bool {
         false
     }
+    /// Requests a new size for the content area without requesting a move.
+    ///
+    /// The size has the same meaning as [`Self::content_size`].
     fn resize(&mut self, size: Size<Pixels>);
+    /// Requests new bounds (origin and size) in the same terms as
+    /// [`Self::bounds`]; see [`crate::Window::set_bounds`] for how each
+    /// platform uses `display_id`.
+    ///
+    /// Bounds updates are asynchronous on native desktop backends and subject
+    /// to platform and window-manager constraints. On backends that honor
+    /// `display_id` (macOS, Windows, and `TestWindow`), ignored when an
+    /// explicit `Some(display_id)` is not currently connected. Ignored while
+    /// the window is fullscreen (and while maximized or minimized on Windows,
+    /// or maximized on X11). Platforms that cannot position top-level windows
+    /// (such as Wayland, web, and iOS) inherit the default implementation,
+    /// which ignores the origin and `display_id` and delegates to
+    /// [`Self::resize`] when not fullscreen. That may itself be a no-op (for
+    /// example on iOS).
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
+        if self.is_fullscreen() {
+            return;
+        }
+        // `bounds` is in `Self::bounds` terms, which may include a window frame,
+        // while `resize` takes a content size, so remove the current frame insets.
+        let frame = self.bounds().size;
+        let content = self.content_size();
+        self.resize(size(
+            bounds.size.width - (frame.width - content.width),
+            bounds.size.height - (frame.height - content.height),
+        ));
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
@@ -1374,12 +1445,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
 
+    fn show_window_menu(&self, _position: Point<Pixels>) {}
+
     // Linux specific methods
     fn inner_window_bounds(&self) -> WindowBounds {
         self.window_bounds()
     }
     fn request_decorations(&self, _decorations: WindowDecorations) {}
-    fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
     fn can_start_external_drag(&self) -> bool {
         false
@@ -1578,6 +1650,30 @@ pub trait PlatformDispatcher: Send + Sync {
     }
 }
 
+/// A generic family whose concrete font name is chosen by the text backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenericFontFamily {
+    /// A face with serifs.
+    Serif,
+    /// A face without serifs.
+    SansSerif,
+    /// A fixed-width face.
+    Monospace,
+    /// A handwriting or script face.
+    Cursive,
+    /// A decorative face.
+    Fantasy,
+}
+
+/// A font file and the index of the selected face within it.
+#[derive(Clone)]
+pub struct FontData {
+    /// Complete font bytes, shared across consumers and faces of a collection.
+    pub data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    /// Zero for a standalone font.
+    pub index: u32,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
@@ -1587,6 +1683,26 @@ pub trait PlatformTextSystem: Send + Sync {
     fn all_font_names(&self) -> Vec<String>;
     /// Get the font ID for a font descriptor.
     fn font_id(&self, descriptor: &Font) -> Result<FontId>;
+    /// Returns the platform's preferred name for a generic family, if available.
+    fn generic_font_family(&self, _family: GenericFontFamily) -> Option<SharedString> {
+        None
+    }
+    /// Returns the selected face for consumers that need outlines, such as SVG text.
+    /// Backends that copy or reconstruct font files should reuse the bytes across calls.
+    /// Returns `None` when the platform does not expose the font file.
+    fn font_data(&self, _font_id: FontId) -> Option<FontData> {
+        None
+    }
+    /// Selects a face covering `character` in the style of `font_id`, skipping
+    /// faces already tried. The result must be loadable through [`Self::font_data`].
+    fn fallback_font(
+        &self,
+        _font_id: FontId,
+        _character: char,
+        _excluded: &[FontId],
+    ) -> Option<FontId> {
+        None
+    }
     /// Prewarm any system font caches needed to shape text.
     fn prewarm_fonts(&self, _font_ids: &[FontId]) {}
     /// Get metrics for a font.
@@ -2814,8 +2930,8 @@ pub struct WindowOptions {
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
-    /// Icon image (X11 only)
-    pub icon: Option<Arc<image::RgbaImage>>,
+    /// Window icon in BGRA order (X11 only).
+    pub icon: Option<Arc<crate::ImageFrame>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
@@ -2877,7 +2993,7 @@ pub struct WindowParams {
 
     /// An image to set as the window icon (x11 only)
     #[cfg_attr(feature = "wayland", allow(dead_code))]
-    pub icon: Option<Arc<image::RgbaImage>>,
+    pub icon: Option<Arc<crate::ImageFrame>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub display_id: Option<DisplayId>,
@@ -3503,125 +3619,6 @@ pub struct Image {
     pub id: u64,
 }
 
-/// Limit for a still image's decoder output and for its RGBA copy.
-pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
-
-/// Limit for one frame of a GIF or animated WebP. Lower because every frame is kept in memory.
-pub(crate) const MAX_DECODED_ANIMATION_FRAME_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
-
-fn rgba_bytes(width: u32, height: u32) -> u64 {
-    (u64::from(width) * u64::from(height)).saturating_mul(4)
-}
-
-fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64) -> Result<()> {
-    // `image` only enforces its own limit in `ImageReader::decode`, which we don't use.
-    let (width, height) = decoder.dimensions();
-    let required_bytes = decoder.total_bytes().max(rgba_bytes(width, height));
-    if required_bytes > max_decoded_bytes {
-        anyhow::bail!(
-            "image of {width}x{height} pixels needs {required_bytes} bytes to decode, \
-             which exceeds the limit of {max_decoded_bytes} bytes"
-        );
-    }
-    Ok(())
-}
-
-pub(crate) fn decode_static_image(
-    bytes: &[u8],
-    format: image::ImageFormat,
-    max_decoded_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
-        .into_decoder()
-        .context("creating image decoder")?;
-    decode_static_image_from_decoder(decoder, max_decoded_bytes)
-}
-
-pub(crate) fn decode_static_image_from_decoder(
-    mut decoder: impl image::ImageDecoder,
-    max_decoded_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    check_decoded_size(&decoder, max_decoded_bytes)?;
-    let orientation = decoder
-        .orientation()
-        .context("reading decoder's orientation")?;
-    let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
-    image.apply_orientation(orientation);
-
-    let mut data = image.into_rgba8();
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-
-    Ok(SmallVec::from_elem(Frame::new(data), 1))
-}
-
-fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
-    format_name: &str,
-    max_frame_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    check_decoded_size(&decoder, max_frame_bytes)?;
-    let mut frames = SmallVec::new();
-
-    for frame in decoder.into_frames() {
-        match frame {
-            Ok(mut frame) => {
-                // Convert from RGBA to BGRA.
-                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                frames.push(frame);
-            }
-            // Fail the whole image instead of showing an animation with frames missing.
-            Err(image::ImageError::Limits(error)) => {
-                anyhow::bail!("{format_name} frame exceeds the limit: {error}");
-            }
-            Err(err) => {
-                log::debug!("Skipping {format_name} frame due to decode error: {err}");
-            }
-        }
-    }
-
-    if frames.is_empty() {
-        anyhow::bail!("{format_name} could not be decoded: all frames failed");
-    }
-
-    Ok(frames)
-}
-
-pub(crate) fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<SmallVec<[Frame; 1]>> {
-    use image::ImageDecoder as _;
-
-    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
-    // A GIF frame can be larger than the canvas, and the decoder has no limits by default.
-    // It holds the frame and up to two canvases at once.
-    let (width, height) = decoder.dimensions();
-    let canvas_bytes = rgba_bytes(width, height);
-    let decoder_budget = canvas_bytes
-        .saturating_mul(2)
-        .saturating_add(max_frame_bytes);
-    let mut limits = image::Limits::no_limits();
-    limits.max_alloc = Some(decoder_budget);
-    decoder.set_limits(limits)?;
-    decode_animated_frames(decoder, "GIF", max_frame_bytes)
-}
-
-pub(crate) fn decode_webp_image(
-    bytes: &[u8],
-    max_decoded_bytes: u64,
-    max_frame_bytes: u64,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
-
-    if decoder.has_animation() {
-        let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-        decode_animated_frames(decoder, "WebP", max_frame_bytes)
-    } else {
-        decode_static_image_from_decoder(decoder, max_decoded_bytes)
-    }
-}
-
 #[derive(Default)]
 struct ImageAssetClaims(FxHashMap<u64, usize>);
 
@@ -3714,28 +3711,28 @@ impl Image {
         ImageSource::Image(self.clone()).is_asset_cached(cx)
     }
 
-    /// Convert the clipboard image to an `ImageData` object.
+    /// Decode with the default decoder. Use [`Self::to_image_data_with`] for a custom decoder.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
-        let max_bytes = MAX_DECODED_IMAGE_BYTES;
-        let max_frame_bytes = MAX_DECODED_ANIMATION_FRAME_BYTES;
-        let decode_static = |format| decode_static_image(&self.bytes, format, max_bytes);
-        let frames = match self.format {
-            ImageFormat::Gif => decode_gif_image(&self.bytes, max_frame_bytes)?,
-            ImageFormat::Png => decode_static(image::ImageFormat::Png)?,
-            ImageFormat::Jpeg => decode_static(image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => decode_webp_image(&self.bytes, max_bytes, max_frame_bytes)?,
-            ImageFormat::Bmp => decode_static(image::ImageFormat::Bmp)?,
-            ImageFormat::Tiff => decode_static(image::ImageFormat::Tiff)?,
-            ImageFormat::Ico => decode_static(image::ImageFormat::Ico)?,
-            ImageFormat::Svg => {
-                return svg_renderer
-                    .render_single_frame(&self.bytes, 1.0)
-                    .map_err(Into::into);
-            }
-            ImageFormat::Pnm => decode_static(image::ImageFormat::Pnm)?,
-        };
+        self.to_image_data_with(svg_renderer, &crate::DefaultImageDecoder)
+    }
 
-        Ok(Arc::new(RenderImage::new(frames)))
+    /// Decode an image with its declared format, bypassing raster decoding for SVG.
+    pub fn to_image_data_with(
+        &self,
+        svg_renderer: SvgRenderer,
+        decoder: &dyn crate::ImageDecoder,
+    ) -> Result<Arc<RenderImage>> {
+        if self.format == ImageFormat::Svg {
+            return Ok(svg_renderer.render_single_frame(&self.bytes, 1.0)?);
+        }
+        decoder
+            .decode(
+                &self.bytes,
+                Some(self.format),
+                crate::ImageDecodeLimits::default(),
+            )?
+            .map(Arc::new)
+            .ok_or_else(|| anyhow::anyhow!("unsupported image format: {:?}", self.format))
     }
 
     /// Get the format of the clipboard image
@@ -3812,10 +3809,20 @@ impl From<String> for ClipboardString {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "image"))]
 mod image_tests {
     use super::*;
+    use crate::{DefaultImageDecoder, ImageDecodeLimits, ImageDecoder};
+    use image::DynamicImage;
+    use std::io::Cursor;
     use std::sync::Arc;
+
+    fn svg_renderer() -> SvgRenderer {
+        SvgRenderer::new(
+            Arc::new(()),
+            Arc::new(crate::TextSystem::new(Arc::new(NoopTextSystem))),
+        )
+    }
 
     #[test]
     fn test_image_to_image_data_applies_exif_orientation() {
@@ -3824,7 +3831,7 @@ mod image_tests {
             include_bytes!("../examples/image/exif-orientation-rotate-180.jpg").to_vec(),
         );
 
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+        let render_image = image.to_image_data(svg_renderer()).unwrap();
 
         assert_eq!(render_image.size(0), size(16.into(), 32.into()));
 
@@ -3843,7 +3850,7 @@ mod image_tests {
                 .to_vec(),
         );
 
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+        let render_image = image.to_image_data(svg_renderer()).unwrap();
         let bytes = render_image.as_bytes(0).unwrap();
 
         for pixel in bytes.chunks_exact(4) {
@@ -3895,15 +3902,24 @@ mod image_tests {
         }
     }
 
+    fn decode(bytes: &[u8], max_image_bytes: u64, max_frame_bytes: u64) -> Result<RenderImage> {
+        let limits = ImageDecodeLimits {
+            max_image_bytes,
+            max_frame_bytes,
+        };
+        DefaultImageDecoder
+            .decode(bytes, None, limits)?
+            .context("unrecognized test image")
+    }
+
     #[test]
     fn test_static_image_over_limit_is_rejected() {
         // 16x32 grayscale, so the RGBA copy needs 2048 bytes.
         let bytes = include_bytes!("../examples/image/exif-orientation-rotate-180.jpg");
 
-        let frames = decode_static_image(bytes, image::ImageFormat::Jpeg, 2048)
-            .expect("image at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_static_image(bytes, image::ImageFormat::Jpeg, 2047));
+        let image = decode(bytes, 2048, 0).expect("image at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(bytes, 2047, 0));
     }
 
     #[test]
@@ -3914,9 +3930,8 @@ mod image_tests {
             image::ImageFormat::Png,
         );
 
-        decode_static_image(&bytes, image::ImageFormat::Png, 32)
-            .expect("image at the limit should decode");
-        assert_too_large(decode_static_image(&bytes, image::ImageFormat::Png, 31));
+        decode(&bytes, 32, 0).expect("image at the limit should decode");
+        assert_too_large(decode(&bytes, 31, 0));
     }
 
     #[test]
@@ -3927,34 +3942,32 @@ mod image_tests {
         );
 
         // A still image ignores the frame limit, whatever its value.
-        let frames = decode_webp_image(&bytes, 16, 0).expect("image at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_webp_image(&bytes, 15, u64::MAX));
+        let image = decode(&bytes, 16, 0).expect("image at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(&bytes, 15, u64::MAX));
     }
 
     #[test]
     fn test_animated_webp_over_limit_is_rejected() {
         // The limit applies to one 1x1 frame, not to the two frames together. An animation
         // ignores the limit for still images, whatever its value.
-        let frames =
-            decode_webp_image(ANIMATED_WEBP, 0, 4).expect("frames at the limit should decode");
-        assert_eq!(frames.len(), 2);
-        assert_too_large(decode_webp_image(ANIMATED_WEBP, u64::MAX, 3));
+        let image = decode(ANIMATED_WEBP, 0, 4).expect("frames at the limit should decode");
+        assert_eq!(image.frame_count(), 2);
+        assert_too_large(decode(ANIMATED_WEBP, u64::MAX, 3));
     }
 
     #[test]
     fn test_gif_over_limit_is_rejected() {
         let full_frame = gif_with_canvas(1, 1);
-        let frames = decode_gif_image(&full_frame, 4).expect("frame at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&full_frame, 3));
+        let image = decode(&full_frame, 0, 4).expect("frame at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(&full_frame, 0, 3));
 
         // The decoder composites a frame that is smaller than the canvas into a third buffer.
         let partial_frame = gif_with_canvas(2, 2);
-        let frames =
-            decode_gif_image(&partial_frame, 16).expect("canvas at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&partial_frame, 15));
+        let image = decode(&partial_frame, 0, 16).expect("canvas at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(&partial_frame, 0, 15));
     }
 
     #[test]
@@ -3967,15 +3980,13 @@ mod image_tests {
         bytes[6..10].copy_from_slice(&[1, 0, 1, 0]);
 
         // The 1x1 canvas always fits, so the limit applies to the 36-byte frame.
-        let frames = decode_gif_image(&bytes, 36).expect("frame at the limit should decode");
-        assert_eq!(frames.len(), 1);
-        assert_too_large(decode_gif_image(&bytes, 35));
+        let image = decode(&bytes, 0, 36).expect("frame at the limit should decode");
+        assert_eq!(image.frame_count(), 1);
+        assert_too_large(decode(&bytes, 0, 35));
     }
 
     #[test]
     fn test_oversized_header_is_rejected_before_decoding() {
-        let svg_renderer = || SvgRenderer::new(Arc::new(()));
-
         // The PNM has no pixel data and the GIF has one 1x1 frame, so only the check of the
         // header against the real limits can produce this error.
 
@@ -3991,18 +4002,20 @@ mod image_tests {
     #[test]
     fn test_animated_webp_image_to_image_data_decodes_frames() {
         let image = Image::from_bytes(ImageFormat::Webp, ANIMATED_WEBP.to_vec());
-        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+        let render_image = image.to_image_data(svg_renderer()).unwrap();
 
         assert_eq!(render_image.frame_count(), 2);
         assert_eq!(render_image.size(0), size(1.into(), 1.into()));
-        assert_eq!(
-            Duration::from(render_image.delay(0)),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            Duration::from(render_image.delay(1)),
-            Duration::from_millis(100)
-        );
+        let [blue, _, red, _] = render_image.as_bytes(0).unwrap() else {
+            panic!("expected one pixel")
+        };
+        assert!(red > blue);
+        let [blue, _, red, _] = render_image.as_bytes(1).unwrap() else {
+            panic!("expected one pixel")
+        };
+        assert!(blue > red);
+        assert_eq!(render_image.frame_duration(0), Duration::from_millis(100));
+        assert_eq!(render_image.frame_duration(1), Duration::from_millis(100));
     }
 }
 

@@ -14,36 +14,28 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSData, NSString};
 use smallvec::SmallVec;
 use strum::IntoEnumIterator as _;
-#[cfg(test)]
-use uuid::Uuid;
 
 use gpui::{
     ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
 };
 
-pub struct Pasteboard {
+pub(crate) struct Pasteboard {
     inner: Retained<NSPasteboard>,
     text_hash_type: Retained<NSString>,
     metadata_type: Retained<NSString>,
 }
 
 impl Pasteboard {
-    pub fn general() -> Option<Self> {
+    pub(crate) fn general() -> Option<Self> {
         let pasteboard: Option<Retained<NSPasteboard>> =
             unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
         pasteboard.map(Self::new)
     }
 
-    pub fn find() -> Option<Self> {
+    pub(crate) fn find() -> Option<Self> {
         let pasteboard: Option<Retained<NSPasteboard>> =
             unsafe { msg_send![class!(NSPasteboard), pasteboardWithName: NSPasteboardNameFind] };
         pasteboard.map(Self::new)
-    }
-
-    #[cfg(test)]
-    pub fn unique() -> Self {
-        let name = NSString::from_str(&format!("zed-test-pasteboard-{}", Uuid::new_v4()));
-        Self::new(NSPasteboard::pasteboardWithName(&name))
     }
 
     fn new(inner: Retained<NSPasteboard>) -> Self {
@@ -56,7 +48,7 @@ impl Pasteboard {
         }
     }
 
-    pub fn read(&self) -> Option<ClipboardItem> {
+    pub(crate) fn read(&self) -> Option<ClipboardItem> {
         unsafe {
             // Check for file paths first
             #[expect(
@@ -159,7 +151,7 @@ impl Pasteboard {
         self.inner.dataForType(kind).map(|data| data.to_vec())
     }
 
-    pub fn write(&self, item: ClipboardItem) {
+    pub(crate) fn write(&self, item: ClipboardItem) {
         match item.entries.as_slice() {
             [] => {
                 // Writing an empty list of entries just clears the clipboard.
@@ -250,50 +242,50 @@ impl From<ImageFormat> for UTType {
 }
 
 // See https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/
-pub struct UTType(Retained<NSString>);
+struct UTType(Retained<NSString>);
 
 impl UTType {
-    pub fn png() -> Self {
+    fn png() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/png
         Self(unsafe { NSPasteboardTypePNG }.retain()) // This is a rare case where there's a built-in NSPasteboardType
     }
 
-    pub fn jpeg() -> Self {
+    fn jpeg() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/jpeg
         Self(NSString::from_str("public.jpeg"))
     }
 
-    pub fn gif() -> Self {
+    fn gif() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/gif
         Self(NSString::from_str("com.compuserve.gif"))
     }
 
-    pub fn webp() -> Self {
+    fn webp() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/webp
         Self(NSString::from_str("org.webmproject.webp"))
     }
 
-    pub fn bmp() -> Self {
+    fn bmp() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/bmp
         Self(NSString::from_str("com.microsoft.bmp"))
     }
 
-    pub fn svg() -> Self {
+    fn svg() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/svg
         Self(NSString::from_str("public.svg-image"))
     }
 
-    pub fn ico() -> Self {
+    fn ico() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/ico
         Self(NSString::from_str("com.microsoft.ico"))
     }
 
-    pub fn tiff() -> Self {
+    fn tiff() -> Self {
         // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/tiff
         Self(unsafe { NSPasteboardTypeTIFF }.retain()) // This is a rare case where there's a built-in NSPasteboardType
     }
 
-    pub fn pnm() -> Self {
+    fn pnm() -> Self {
         //https://en.wikipedia.org/w/index.php?title=Netpbm&oldid=1336679433 under Uniform Type Identifier
         Self(NSString::from_str("public.pbm"))
     }
@@ -310,9 +302,46 @@ mod tests {
 
     use super::*;
 
+    /// A private named pasteboard for one test, released when dropped.
+    ///
+    /// Named pasteboards are shared system-wide, so the name includes the test
+    /// and the process: concurrent test runs on one machine then never share a
+    /// pasteboard, while names stay predictable within a run.
+    struct TestPasteboard(Pasteboard);
+
+    impl TestPasteboard {
+        fn new(test_name: &str) -> Self {
+            let name = NSString::from_str(&format!(
+                "zed-test-pasteboard-{}-{test_name}",
+                std::process::id()
+            ));
+            let pasteboard = Pasteboard::new(NSPasteboard::pasteboardWithName(&name));
+            // A crashed earlier run whose process ID was reused may have left
+            // contents behind.
+            pasteboard.inner.clearContents();
+            Self(pasteboard)
+        }
+    }
+
+    impl std::ops::Deref for TestPasteboard {
+        type Target = Pasteboard;
+
+        fn deref(&self) -> &Pasteboard {
+            &self.0
+        }
+    }
+
+    impl Drop for TestPasteboard {
+        fn drop(&mut self) {
+            // SAFETY: `releaseGlobally` takes no arguments and returns nothing,
+            // and the pasteboard is not used after this.
+            let _: () = unsafe { msg_send![&*self.0.inner, releaseGlobally] };
+        }
+    }
+
     #[test]
     fn test_string() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_string");
         assert_eq!(pasteboard.read(), None);
 
         let item = ClipboardItem::new_string("1".to_string());
@@ -348,7 +377,9 @@ mod tests {
 
     #[test]
     fn test_custom_types_survive_creation_autorelease_pool() {
-        let pasteboard = autoreleasepool(|_| Pasteboard::unique());
+        let pasteboard = autoreleasepool(|_| {
+            TestPasteboard::new("test_custom_types_survive_creation_autorelease_pool")
+        });
 
         assert_eq!(pasteboard.text_hash_type.to_string(), "zed-text-hash");
         assert_eq!(pasteboard.metadata_type.to_string(), "zed-metadata");
@@ -365,7 +396,7 @@ mod tests {
 
     #[test]
     fn test_read_external_path() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_external_path");
 
         unsafe {
             simulate_external_file_copy(&pasteboard, &["/test.txt"]);
@@ -395,7 +426,7 @@ mod tests {
 
     #[test]
     fn test_read_external_paths_with_spaces() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_external_paths_with_spaces");
         let paths = ["/some file with spaces.txt"];
 
         unsafe {
@@ -414,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_read_multiple_external_paths() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_multiple_external_paths");
         let paths = ["/file.txt", "/image.png"];
 
         unsafe {
@@ -446,7 +477,7 @@ mod tests {
 
     #[test]
     fn test_read_image() {
-        let pasteboard = Pasteboard::unique();
+        let pasteboard = TestPasteboard::new("test_read_image");
 
         // Smallest valid PNG: 1x1 transparent pixel
         let png_bytes: &[u8] = &[
